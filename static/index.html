@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Modal GPU Launcher</title>
+<style>
+  :root { --bg:#f6f6f3; --card:#fff; --ink:#1c1c1a; --muted:#6b6b65; --line:#e3e2dc;
+          --accent:#2f5bea; --ok:#1f8a4c; --warn:#b7791f; --bad:#c53030; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--ink); }
+  main { max-width:620px; margin:0 auto; padding:48px 20px; }
+  h1 { font-size:22px; margin:0 0 4px; }
+  .sub { color:var(--muted); margin:0 0 24px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:24px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:0 0 4px; }
+  input { width:100%; padding:9px 11px; border:1px solid var(--line); border-radius:7px; font:inherit; margin-bottom:14px; }
+  button { padding:9px 16px; border-radius:7px; border:1px solid var(--line); background:#fff; font:inherit; cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.danger { color:var(--bad); border-color:#efcaca; }
+  button:disabled { opacity:.5; cursor:not-allowed; }
+  .note { font-size:13px; color:var(--muted); margin:14px 0 0; }
+  .err { color:var(--bad); font-size:14px; margin-top:12px; white-space:pre-wrap; }
+  .pill { display:inline-flex; align-items:center; gap:7px; font-size:13px; padding:3px 11px; border-radius:99px; }
+  .pill::before { content:""; width:8px; height:8px; border-radius:50%; background:currentColor; }
+  .pill.running { color:var(--ok); background:#e7f5ed; }
+  .pill.busy { color:var(--warn); background:#fbf2e2; }
+  .pill.done { color:var(--muted); background:#eeeeea; }
+  .pill.bad { color:var(--bad); background:#fdecec; }
+  .head { display:flex; justify-content:space-between; align-items:center; margin-bottom:20px; }
+  .stats { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+  .stat { border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .stat .k { font-size:13px; color:var(--muted); }
+  .stat .v { font-size:30px; font-weight:600; font-variant-numeric:tabular-nums; letter-spacing:-.01em; }
+  table { width:100%; border-collapse:collapse; font-size:13px; margin-top:18px; font-variant-numeric:tabular-nums; }
+  td { padding:5px 0; border-bottom:1px solid var(--line); } td:last-child { text-align:right; }
+  .meta { font-size:13px; color:var(--muted); margin-top:14px; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Modal GPU Launcher</h1>
+  <p class="sub" id="sub">Start a GPU in your own Modal account and watch its uptime and cost.</p>
+
+  <!-- Step 1: token form -->
+  <section class="card" id="formCard">
+    <label for="tokenId">Modal token ID</label>
+    <input id="tokenId" placeholder="ak-…" autocomplete="off" spellcheck="false">
+    <label for="tokenSecret">Modal token secret</label>
+    <input id="tokenSecret" type="password" placeholder="as-…" autocomplete="off">
+    <button id="startBtn" class="primary">Start GPU</button>
+    <div id="formErr" class="err"></div>
+    <p class="note">Create a token at modal.com → Settings → API Tokens. It is sent over HTTPS, kept in this
+      server's memory for your session only, and never stored. The GPU is billed to your Modal account.</p>
+  </section>
+
+  <!-- Step 2: running GPU -->
+  <section class="card hidden" id="runCard">
+    <div class="head">
+      <span id="status" class="pill busy">starting</span>
+      <button id="stopBtn" class="danger">Stop GPU</button>
+    </div>
+    <div class="stats">
+      <div class="stat"><div class="k">Uptime</div><div class="v" id="uptime">0:00:00</div></div>
+      <div class="stat"><div class="k">Estimated cost</div><div class="v" id="cost">$0.0000</div></div>
+    </div>
+    <table>
+      <tr><td>GPU</td><td id="cGpu">$0.0000</td></tr>
+      <tr><td>CPU</td><td id="cCpu">$0.0000</td></tr>
+      <tr><td>Memory</td><td id="cMem">$0.0000</td></tr>
+    </table>
+    <div class="meta" id="meta"></div>
+    <div id="runErr" class="err"></div>
+    <button id="againBtn" class="hidden" style="margin-top:16px">Start another GPU</button>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let sid = sessionStorage.getItem("sid");
+let last = null;          // last status from the server
+let lastAt = 0;           // when we received it (ms)
+let pollTimer = null;
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, { headers: { "content-type": "application/json" }, ...opts });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.detail || `HTTP ${r.status}`);
+  return body;
+}
+
+const fmtTime = (s) => {
+  s = Math.max(0, Math.floor(s));
+  return `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+};
+const fmt$ = (x) => "$" + x.toFixed(x < 1 ? 4 : 2);
+
+function show(card) {
+  $("formCard").classList.toggle("hidden", card !== "form");
+  $("runCard").classList.toggle("hidden", card !== "run");
+}
+
+// Redraw every second, extrapolating between server polls so the clock ticks smoothly.
+function render() {
+  if (!last) return;
+  const extra = last.running && last.uptime_s != null ? (Date.now() - lastAt) / 1000 : 0;
+  const up = (last.uptime_s || 0) + extra;
+  const scale = last.uptime_s ? up / last.uptime_s : 0;
+  const c = last.cost;
+  $("uptime").textContent = fmtTime(up);
+  $("cost").textContent = fmt$(c.total * scale || 0);
+  $("cGpu").textContent = fmt$(c.gpu * scale || 0);
+  $("cCpu").textContent = fmt$(c.cpu * scale || 0);
+  $("cMem").textContent = fmt$(c.memory * scale || 0);
+}
+setInterval(render, 1000);
+
+function setStatus(s) {
+  const pill = $("status");
+  pill.textContent = s.state.startsWith("error") ? "error" : s.state;
+  pill.className = "pill " + (s.state.startsWith("error") ? "bad"
+    : s.state === "running" ? "running" : s.running ? "busy" : "done");
+  $("stopBtn").classList.toggle("hidden", !s.running);
+  $("againBtn").classList.toggle("hidden", s.running);
+  $("meta").textContent = [s.gpu_name, s.sandbox_id,
+    s.running ? `auto-stops after ${s.max_minutes} min` : null].filter(Boolean).join(" · ");
+  $("runErr").textContent = s.state.startsWith("error") ? s.state : "";
+}
+
+async function poll() {
+  clearTimeout(pollTimer);
+  if (!sid) return;
+  try {
+    const s = await api(`/api/status/${sid}`);
+    last = s; lastAt = Date.now();
+    setStatus(s); render();
+    if (!s.running) { sessionStorage.removeItem("sid"); return; }
+  } catch (e) {
+    $("runErr").textContent = e.message;
+    $("stopBtn").classList.add("hidden");
+    $("againBtn").classList.remove("hidden");
+    sessionStorage.removeItem("sid");
+    return;
+  }
+  pollTimer = setTimeout(poll, 5000);
+}
+
+$("startBtn").onclick = async () => {
+  $("formErr").textContent = "";
+  const token_id = $("tokenId").value.trim(), token_secret = $("tokenSecret").value.trim();
+  if (!token_id || !token_secret) { $("formErr").textContent = "Enter both the token ID and the secret."; return; }
+  $("startBtn").disabled = true;
+  try {
+    const r = await api("/api/start", { method: "POST", body: JSON.stringify({ token_id, token_secret }) });
+    sid = r.session_id;
+    sessionStorage.setItem("sid", sid);
+    $("tokenSecret").value = "";
+    last = null;
+    setStatus({ state: "starting", running: true });
+    show("run");
+    poll();
+  } catch (e) {
+    $("formErr").textContent = e.message;
+  } finally {
+    $("startBtn").disabled = false;
+  }
+};
+
+$("stopBtn").onclick = async () => {
+  $("stopBtn").disabled = true;
+  try {
+    const s = await api(`/api/stop/${sid}`, { method: "POST" });
+    last = s; lastAt = Date.now(); setStatus(s); render();
+    sessionStorage.removeItem("sid");
+    clearTimeout(pollTimer);
+  } catch (e) { $("runErr").textContent = e.message; }
+  $("stopBtn").disabled = false;
+};
+
+$("againBtn").onclick = () => { sid = null; last = null; show("form"); };
+
+api("/api/config").then((c) => {
+  $("sub").textContent = `Start a ${c.gpu} GPU in your own Modal account. ` +
+    `About ${fmt$(c.per_hour)}/hour (GPU + ${c.cpu} CPU core + ${c.memory_mib / 1024} GiB memory), billed by Modal.`;
+}).catch(() => {});
+
+if (sid) { show("run"); setStatus({ state: "reconnecting", running: true }); poll(); }
+else show("form");
+</script>
+</body>
+</html>
